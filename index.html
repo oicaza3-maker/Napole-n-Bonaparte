@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subtítulos traducidos</title>
+<style>
+:root{--bg:#eef3f6;--fg:#12283a;--box:#fff;--ac:#0b6e69;--sub:#ffd84d;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1c28;--fg:#e8f0f4;--box:#182a3a;--ac:#35a89f}}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,sans-serif}
+main{max-width:36rem;margin:auto;padding:1.5rem 1rem}
+h1{background:#12283a;color:var(--sub);padding:.5rem .8rem;font-size:1.6rem}
+label{display:block;margin:1rem 0 .25rem;font-weight:600}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;border:1px solid var(--ac);border-radius:6px;background:var(--box);color:var(--fg)}
+button{background:var(--ac);color:#fff;margin-top:1.2rem;font-weight:700}
+button:disabled{opacity:.5}
+video{width:100%;margin-top:1rem}
+#estado{font-weight:600;min-height:1.5em}
+small{display:block;margin-top:1.5rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Subtítulos traducidos</h1>
+<p>Elige un video de tu dispositivo. Se procesa aquí mismo y no se sube a ningún servidor.</p>
+<label for="archivo">Video (mejor si dura menos de 3 minutos)</label>
+<input id="archivo" type="file" accept="video/*">
+<label for="de">Idioma que se habla en el video</label>
+<select id="de"></select>
+<label for="a">Traducir a</label>
+<select id="a"></select>
+<button id="ir">Crear subtítulos</button>
+<p id="estado" role="status"></p>
+<video id="video" controls playsinline hidden></video>
+<button id="bajar" hidden>Descargar subtítulos (.srt)</button>
+<small>La primera vez se descargan varios cientos de MB: usa Wi-Fi. Los modelos vienen de Hugging Face y jsDelivr, que pueden ver tu dirección IP, pero no reciben tu video. La traducción puede tener errores. Usa solo videos propios o con permiso.</small>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const idiomas={es:'Español',en:'Inglés',pt:'Portugués',fr:'Francés',it:'Italiano',de:'Alemán',zh:'Chino',ja:'Japonés',ko:'Coreano',ru:'Ruso',ar:'Árabe',hi:'Hindi'};
+for(const [c,n] of Object.entries(idiomas)){$('de').add(new Option(n,c));$('a').add(new Option(n,c));}
+$('de').value='en';
+let voz,traductor,srt='',urlVideo,urlPista;
+const decir=t=>$('estado').textContent=t;
+const avance=p=>{if(p.status==='progress')decir(`Descargando modelo: ${Math.round(p.progress)} % de ${p.file}`)};
+const tiempo=s=>new Date(Math.round(s*1000)).toISOString().slice(11,23);
+
+async function leerAudio(f){
+  const ctx=new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});
+  try{
+    const b=await ctx.decodeAudioData(await f.arrayBuffer());
+    const x=b.getChannelData(0).slice();
+    if(b.numberOfChannels>1){const y=b.getChannelData(1);for(let i=0;i<x.length;i++)x[i]=(x[i]+y[i])/2;}
+    return x;
+  }finally{ctx.close();}
+}
+
+$('ir').onclick=async()=>{
+  const f=$('archivo').files[0],de=$('de').value,a=$('a').value;
+  if(!f)return decir('Primero elige un video.');
+  $('ir').disabled=true;$('bajar').hidden=true;$('video').hidden=true;
+  try{
+    decir('Leyendo el audio…');
+    const audio=await leerAudio(f);
+    const {pipeline}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1');
+    voz??=await pipeline('automatic-speech-recognition','Xenova/whisper-base',{dtype:'q8',progress_callback:avance});
+    decir('Escuchando el video…');
+    const r=await voz(audio,{language:de,task:'transcribe',return_timestamps:true,chunk_length_s:30,stride_length_s:5});
+    const partes=r.chunks.filter(c=>c.text.trim());
+    if(!partes.length)throw new Error('No se detectó voz en el video.');
+    if(de!==a)traductor??=await pipeline('translation','Xenova/m2m100_418M',{dtype:'q8',progress_callback:avance});
+    const lineas=[];
+    for(const [i,c] of partes.entries()){
+      decir(`Traduciendo frase ${i+1} de ${partes.length}…`);
+      const texto=de===a?c.text:(await traductor(c.text,{src_lang:de,tgt_lang:a}))[0].translation_text;
+      const ini=c.timestamp[0],fin=c.timestamp[1]??Math.min(ini+4,audio.length/16000);
+      lineas.push({ini,fin,texto:texto.trim()});
+    }
+    const cuerpo=lineas.map((l,i)=>`${i+1}\n${tiempo(l.ini)} --> ${tiempo(l.fin)}\n${l.texto}\n`).join('\n');
+    srt=cuerpo.replace(/(\d{2}:\d{2}:\d{2})\.(\d{3})/g,'$1,$2');
+    URL.revokeObjectURL(urlVideo);URL.revokeObjectURL(urlPista);
+    urlVideo=URL.createObjectURL(f);
+    urlPista=URL.createObjectURL(new Blob(['WEBVTT\n\n'+cuerpo],{type:'text/vtt'}));
+    const v=$('video');v.replaceChildren();v.src=urlVideo;
+    const t=document.createElement('track');
+    Object.assign(t,{kind:'subtitles',srclang:a,label:idiomas[a],src:urlPista,default:true});
+    v.append(t);v.hidden=false;t.track.mode='showing';$('bajar').hidden=false;
+    decir('Listo. Reproduce el video para ver los subtítulos.');
+  }catch(e){
+    console.error(e);
+    decir('No se pudo procesar. Prueba un video MP4 más corto, con Wi-Fi o en una computadora. Detalle: '+e.message);
+  }
+  $('ir').disabled=false;
+};
+
+$('bajar').onclick=()=>{
+  const u=URL.createObjectURL(new Blob([srt],{type:'text/plain'}));
+  Object.assign(document.createElement('a'),{href:u,download:'subtitulos.srt'}).click();
+  setTimeout(()=>URL.revokeObjectURL(u),1000);
+};
+</script>
+</body>
+</html>
