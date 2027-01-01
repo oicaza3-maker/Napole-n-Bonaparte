@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Borrador de fotos y videos</title>
+<style>
+:root{--bg:#f3f0f7;--fg:#24163a;--ac:#6a34b8;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1326;--fg:#eee8f7;--ac:#8a57d6}}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,sans-serif}
+main{max-width:44rem;margin:auto;padding:1rem}
+input,button{font:inherit;width:100%;box-sizing:border-box;margin-top:.8rem}
+button{padding:.7rem;border:0;border-radius:8px;background:var(--ac);color:#fff;font-weight:700}
+button:disabled{opacity:.4}
+canvas{display:block;max-width:100%;margin:.8rem auto 0;touch-action:none;cursor:crosshair}
+a{color:inherit;font-weight:700}
+</style>
+</head>
+<body>
+<main>
+<h1>Borrador de fotos y videos</h1>
+<p>Pinta encima de lo que quieres quitar. Todo se procesa en tu dispositivo. Úsalo solo con contenido propio o con permiso del autor.</p>
+<input id="archivo" type="file" accept="image/*,video/*" aria-label="Elegir foto o video">
+<label>Tamaño del pincel <input id="pincel" type="range" min="5" max="80" value="20"></label>
+<canvas id="lienzo" width="0" height="0"></canvas>
+<button id="borrar" disabled>Borrar lo pintado</button>
+<button id="limpiar" disabled>Quitar la pintura</button>
+<p id="estado" role="status"></p>
+<p><a id="bajar" hidden>Descargar resultado</a></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const c=$('lienzo'),x=c.getContext('2d',{willReadFrequently:true});
+const base=document.createElement('canvas'),bx=base.getContext('2d');
+const m=document.createElement('canvas'),mx=m.getContext('2d',{willReadFrequently:true});
+let video=null,pintando=false,prev,url,salida,audio;
+const decir=t=>$('estado').textContent=t;
+
+function preparar(fuente,w,h){
+  const e=Math.min(1,1280/Math.max(w,h));
+  c.width=base.width=m.width=Math.round(w*e/2)*2;
+  c.height=base.height=m.height=Math.round(h*e/2)*2;
+  bx.drawImage(fuente,0,0,c.width,c.height);
+  ver();$('borrar').disabled=$('limpiar').disabled=false;
+  decir('Pinta sobre el objeto o la marca.');
+}
+function ver(){x.drawImage(base,0,0);x.globalAlpha=.5;x.drawImage(m,0,0);x.globalAlpha=1;}
+
+$('archivo').onchange=()=>{
+  const f=$('archivo').files[0];if(!f)return;
+  URL.revokeObjectURL(url);url=URL.createObjectURL(f);
+  $('bajar').hidden=true;video=null;audio=null;
+  if(f.type.startsWith('video')){
+    const v=document.createElement('video');
+    v.playsInline=true;v.preload='auto';v.src=url;
+    v.onloadeddata=()=>{v.currentTime=Math.min(.1,v.duration/2);
+      v.onseeked=()=>{v.onseeked=null;video=v;preparar(v,v.videoWidth,v.videoHeight);};};
+    v.onerror=()=>decir('Este video no se puede abrir. Prueba con un MP4.');
+  }else{
+    const i=new Image();
+    i.onload=()=>preparar(i,i.naturalWidth,i.naturalHeight);
+    i.onerror=()=>decir('Esta imagen no se puede abrir. Prueba con JPG o PNG.');
+    i.src=url;
+  }
+};
+
+function punto(e){const r=c.getBoundingClientRect();return[(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height];}
+function trazo(e){
+  const p=punto(e),r=c.getBoundingClientRect();
+  mx.strokeStyle='#f0f';mx.lineCap='round';mx.lineWidth=$('pincel').value*c.width/r.width;
+  mx.beginPath();mx.moveTo(...(prev||p));mx.lineTo(p[0]+.1,p[1]);mx.stroke();prev=p;ver();
+}
+c.onpointerdown=e=>{pintando=true;prev=null;c.setPointerCapture(e.pointerId);trazo(e);};
+c.onpointermove=e=>pintando&&trazo(e);
+c.onpointerup=c.onpointercancel=()=>pintando=false;
+$('limpiar').onclick=()=>{mx.clearRect(0,0,m.width,m.height);ver();};
+
+// Orden de relleno: de los bordes de la zona pintada hacia el centro
+function plan(){
+  const w=m.width,h=m.height,a=mx.getImageData(0,0,w,h).data;
+  const falta=new Uint8Array(w*h);
+  for(let i=0;i<w*h;i++)falta[i]=a[i*4+3]>20?1:0;
+  const vecinos=i=>{const px=i%w,py=(i/w)|0,s=[];
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      const nx=px+dx,ny=py+dy;
+      if((dx||dy)&&nx>=0&&ny>=0&&nx<w&&ny<h)s.push(ny*w+nx);}
+    return s;};
+  const pasos=[],visto=new Uint8Array(w*h);
+  let frente=[];
+  for(let i=0;i<w*h;i++)if(falta[i]&&vecinos(i).some(j=>!falta[j])){frente.push(i);visto[i]=1;}
+  while(frente.length){
+    const capa=frente.map(i=>[i,vecinos(i).filter(j=>!falta[j])]),sig=[];
+    for(const [i,n] of capa){pasos.push([i,n,vecinos(i)]);}
+    for(const i of frente)falta[i]=0;
+    for(const i of frente)for(const j of vecinos(i))if(falta[j]&&!visto[j]){visto[j]=1;sig.push(j);}
+    frente=sig;
+  }
+  return pasos;
+}
+function rellenar(ctx,pasos){
+  const img=ctx.getImageData(0,0,c.width,c.height),d=img.data;
+  const media=(i,n)=>{for(let k=0;k<3;k++){let s=0;for(const j of n)s+=d[j*4+k];d[i*4+k]=s/n.length;}};
+  for(const p of pasos)media(p[0],p[1]);
+  for(let r=0;r<6;r++)for(const p of pasos)media(p[0],p[2]);
+  ctx.putImageData(img,0,0);
+}
+function ofrecer(blob,nombre){
+  URL.revokeObjectURL(salida);salida=URL.createObjectURL(blob);
+  Object.assign($('bajar'),{href:salida,download:nombre,hidden:false});
+}
+
+$('borrar').onclick=async()=>{
+  const pasos=plan();
+  if(!pasos.length)return decir('Primero pinta lo que quieres borrar.');
+  if(!video){
+    rellenar(bx,pasos);mx.clearRect(0,0,m.width,m.height);ver();
+    base.toBlob(b=>ofrecer(b,'editada.png'));
+    return decir('Listo.');
+  }
+  const bloquear=v=>['archivo','borrar','limpiar'].forEach(id=>$(id).disabled=v);
+  bloquear(true);c.style.pointerEvents='none';
+  try{
+    if(!window.MediaRecorder||!c.captureStream)throw new Error('Este navegador no permite grabar video.');
+    if(!audio){
+      const ac=new (window.AudioContext||window.webkitAudioContext)();
+      const dest=ac.createMediaStreamDestination();
+      ac.createMediaElementSource(video).connect(dest);
+      audio={ac,dest};
+    }
+    await audio.ac.resume();
+    video.currentTime=0;
+    await new Promise(r=>setTimeout(r,300));
+    const flujo=c.captureStream(30);
+    audio.dest.stream.getAudioTracks().forEach(t=>flujo.addTrack(t));
+    const tipo=['video/mp4','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+    const g=new MediaRecorder(flujo,{mimeType:tipo,videoBitsPerSecond:5e6}),trozos=[];
+    g.ondataavailable=e=>trozos.push(e.data);
+    g.onstop=()=>{ofrecer(new Blob(trozos,{type:tipo}),'editado.'+(tipo.includes('mp4')?'mp4':'webm'));decir('Listo.');bloquear(false);c.style.pointerEvents='';};
+    const cuadro=()=>{
+      x.drawImage(video,0,0,c.width,c.height);rellenar(x,pasos);
+      decir(`Procesando ${Math.round(video.currentTime/video.duration*100)} %. Deja la pantalla abierta.`);
+      if(video.ended)g.stop();else requestAnimationFrame(cuadro);
+    };
+    await video.play();g.start();cuadro();
+  }catch(e){decir('No se pudo procesar el video: '+e.message);bloquear(false);c.style.pointerEvents='';}
+};
+</script>
+</body>
+</html>
